@@ -86,6 +86,9 @@ struct ApiVideoEntry {
     size: u64,
     width: u32,
     height: u32,
+    aspect: f64,
+    /// Seconds since the Unix epoch, 0 if unknown
+    modified: u64,
     fps: f64,
     codec: String,
     audio_codecs: Vec<String>,
@@ -97,6 +100,11 @@ struct ApiChapter {
     start: f64,
     end: f64,
     title: String,
+}
+
+fn unix_seconds(time: Option<std::time::SystemTime>) -> u64 {
+    time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
 }
 
 pub async fn api_videos_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -126,6 +134,8 @@ pub async fn api_videos_handler(State(state): State<Arc<AppState>>) -> impl Into
                 size: entry.meta.size,
                 width: entry.meta.width,
                 height: entry.meta.height,
+                aspect: entry.meta.aspect,
+                modified: unix_seconds(entry.modified),
                 fps: entry.meta.fps,
                 codec: entry.meta.codec.clone(),
                 audio_codecs: entry.meta.audio_codecs.clone(),
@@ -194,9 +204,7 @@ pub async fn thumb_handler(
     };
 
     // The mtime keys the cache so a replaced file gets fresh thumbnails
-    let mtime = modified
-        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
+    let mtime = unix_seconds(modified);
     let cache_key = format!("{id}-{idx}-{mode}-{offset}-{width}-{mtime}");
 
     if let Some(data) = THUMB_CACHE.get(&cache_key).await {

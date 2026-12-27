@@ -112,6 +112,9 @@ pub struct VideoMetadata {
     pub size: u64,
     pub width: u32,
     pub height: u32,
+    /// Width to height as displayed, 0 if unknown. Differs from `width / height`
+    /// for anamorphic video, such as most DVDs.
+    pub aspect: f64,
     pub fps: f64,
     pub codec: String,
     pub audio_codecs: Vec<String>,
@@ -151,6 +154,8 @@ struct FFProbeStream {
     width: Option<u32>,
     height: Option<u32>,
     #[serde(default)]
+    sample_aspect_ratio: String,
+    #[serde(default)]
     avg_frame_rate: String,
 }
 
@@ -168,6 +173,21 @@ struct FFProbeTags {
     title_upper: Option<String>,
 }
 
+/// Proportions of the displayed picture. ffprobe reports the shape of a pixel as
+/// "64:45", and as "0:1", "N/A" or not at all if the file does not record it.
+#[allow(clippy::similar_names)]
+fn display_aspect(width: u32, height: u32, sample_aspect_ratio: &str) -> f64 {
+    if width == 0 || height == 0 {
+        return 0.0;
+    }
+    let pixel = sample_aspect_ratio
+        .split_once(':')
+        .and_then(|(num, den)| Some((num.parse::<f64>().ok()?, den.parse::<f64>().ok()?)))
+        .filter(|(num, den)| *num > 0.0 && *den > 0.0)
+        .map_or(1.0, |(num, den)| num / den);
+    f64::from(width) / f64::from(height) * pixel
+}
+
 pub async fn get_extended_metadata(path: &Path) -> Result<VideoMetadata> {
     let output = Command::new(ffprobe_path())
         .args([
@@ -178,7 +198,7 @@ pub async fn get_extended_metadata(path: &Path) -> Result<VideoMetadata> {
             "-show_entries",
             "format=duration,size,bit_rate",
             "-show_entries",
-            "stream=codec_type,codec_name,width,height,avg_frame_rate",
+            "stream=codec_type,codec_name,width,height,sample_aspect_ratio,avg_frame_rate",
             "-show_chapters",
         ])
         .arg(path)
@@ -201,6 +221,19 @@ pub async fn get_extended_metadata(path: &Path) -> Result<VideoMetadata> {
     });
     let duration = fmt.duration.parse::<f64>().unwrap_or(0.0);
     let size = fmt.size.parse::<u64>().unwrap_or(0);
+
+    let aspect = raw
+        .streams
+        .iter()
+        .flatten()
+        .find(|s| s.codec_type == "video")
+        .map_or(0.0, |s| {
+            display_aspect(
+                s.width.unwrap_or(0),
+                s.height.unwrap_or(0),
+                &s.sample_aspect_ratio,
+            )
+        });
 
     let (width, height, fps_str, codec, audio_codecs) = if let Some(streams) = raw.streams {
         let video = streams.iter().find(|s| s.codec_type == "video");
@@ -280,6 +313,7 @@ pub async fn get_extended_metadata(path: &Path) -> Result<VideoMetadata> {
         size,
         width,
         height,
+        aspect,
         fps,
         codec,
         audio_codecs,
@@ -295,9 +329,14 @@ async fn run_ffmpeg_thumb(path: &Path, seek_time: Option<f64>, width: u16) -> Re
     }
     cmd.arg("-i").arg(path);
     cmd.args(["-frames:v", "1"]);
-    if width > 0 {
-        cmd.args(["-vf", &format!("scale={width}:-2")]);
-    }
+    // Browsers ignore the pixel shape stored in a JPEG, so anamorphic video is
+    // scaled to square pixels here.
+    let scale = if width > 0 {
+        format!("scale=w={width}:h=max(2\\,2*round({width}/dar/2)),setsar=1")
+    } else {
+        "scale=w=2*round(iw*sar/2):h=ih,setsar=1".to_string()
+    };
+    cmd.args(["-vf", &scale]);
     cmd.args(["-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]);
 
     let output = cmd.output().await?;
@@ -310,7 +349,7 @@ async fn run_ffmpeg_thumb(path: &Path, seek_time: Option<f64>, width: u16) -> Re
 }
 
 /// Video codecs browsers can play natively. Must match the frontend's
-/// `BROWSER_COMPAT_VIDEO` list in `assets.rs`.
+/// `BROWSER_COMPAT_VIDEO` list in `script.js`.
 const BROWSER_COMPAT_VIDEO: &[&str] = &["h264", "vp8", "vp9", "av1"];
 
 pub fn is_browser_compatible_video(codec: &str) -> bool {
@@ -522,6 +561,25 @@ pub async fn render_thumb(path: &Path, time: f64, width: u16) -> Result<Vec<u8>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aspect_of_square_pixels() {
+        let wide = 16.0 / 9.0;
+        assert!((display_aspect(1920, 1080, "1:1") - wide).abs() < 1e-9);
+        assert!((display_aspect(1920, 1080, "") - wide).abs() < 1e-9);
+        assert!((display_aspect(1920, 1080, "0:1") - wide).abs() < 1e-9);
+        assert!((display_aspect(1920, 1080, "N/A") - wide).abs() < 1e-9);
+    }
+
+    #[test]
+    fn aspect_of_anamorphic_dvd() {
+        assert!((display_aspect(720, 576, "64:45") - 16.0 / 9.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn aspect_without_dimensions_is_unknown() {
+        assert!(display_aspect(0, 0, "1:1").abs() < f64::EPSILON);
+    }
 
     #[test]
     fn version_release_build() {

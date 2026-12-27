@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>VidDeck</title>
+    <link rel="icon" type="image/svg+xml" href="/viddeck.svg">
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body data-style="lighttable">
+    <header class="bar">
+        <div class="brand">
+            <!--LOGO-->
+            <h1>VidDeck</h1>
+            <p id="count"></p>
+        </div>
+        <label class="search">
+            <svg class="icon"><use href="#i-search"/></svg>
+            <input id="search" type="search" placeholder="Search" aria-label="Search" autocomplete="off">
+        </label>
+        <select id="sort" aria-label="Sort by" title="Sort by">
+            <option value="name">Name</option>
+            <option value="newest">Newest</option>
+            <option value="longest">Longest</option>
+            <option value="largest">Largest</option>
+        </select>
+        <label class="zoom" title="Thumbnail size">
+            <svg class="icon"><use href="#i-grid"/></svg>
+            <input id="zoom" type="range" min="130" max="480" step="10" aria-label="Thumbnail size">
+        </label>
+        <details class="settings" id="settings">
+            <summary class="icon-btn" title="Settings" aria-label="Settings"><svg class="icon"><use href="#i-settings"/></svg></summary>
+            <div class="panel">
+                <label>Style
+                    <select id="set-style">
+                        <option value="lighttable">Light table</option>
+                        <option value="contact">Contact sheet</option>
+                    </select>
+                </label>
+                <label>Preview position
+                    <select id="set-mode">
+                        <option value="percent">Percent</option>
+                        <option value="seconds">Seconds</option>
+                    </select>
+                </label>
+                <label><span id="offset-label">Percent of the chapter</span>
+                    <input id="set-offset" type="number" min="0" step="0.5">
+                </label>
+                <label>Image resolution
+                    <select id="set-width">
+                        <option value="640">640 px</option>
+                        <option value="1280">1280 px</option>
+                        <option value="1920">1920 px</option>
+                        <option value="0">Original</option>
+                    </select>
+                </label>
+            </div>
+        </details>
+    </header>
+    <nav id="pages" aria-label="Pages"></nav>
+    <main id="videos"></main>
+    <div id="message" class="message" hidden></div>
+    <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Enlarged view"></div>
+
+    <svg width="0" height="0" class="symbols" aria-hidden="true">
+        <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+        <symbol id="i-grid" viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></symbol>
+        <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+        <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z" fill="currentColor"/></symbol>
+        <symbol id="i-system" viewBox="0 0 24 24"><path d="M3.5 5h17v11.5h-17zM8.5 20h7M12 16.5V20"/></symbol>
+        <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 6h6l2 2.5h9v10h-17z"/></symbol>
+        <symbol id="i-rename" viewBox="0 0 24 24"><path d="m5 19 .8-3.8L16.5 4.5l3 3L8.8 18.2z"/></symbol>
+        <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+        <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+        <symbol id="i-prev" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+        <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    </svg>
+    <script src="/script.js"></script>
+</body>
+</html>

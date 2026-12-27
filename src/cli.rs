@@ -20,7 +20,7 @@ pub struct Args {
     #[arg(short, long)]
     pub watch: bool,
 
-    /// Replace the System, Browser and Folder buttons with playback in the browser
+    /// Play videos in the browser only, without the buttons for the system player and the folder
     #[arg(long)]
     pub remote: bool,
 

@@ -1,4 +1,4 @@
-// Test-only mirror of the JS `humanTs` in assets.rs, which is what
+// Test-only mirror of the JS `humanTs` in script.js, which is what
 // production uses — keep both implementations in sync.
 #[cfg(test)]
 pub fn human_ts(sec: f64) -> String {
@@ -16,7 +16,7 @@ pub fn human_ts(sec: f64) -> String {
     }
 }
 
-// Test-only mirror of the JS `humanSize` in assets.rs — see human_ts above.
+// Test-only mirror of the JS `humanSize` in script.js, see human_ts above.
 #[cfg(test)]
 #[allow(clippy::cast_precision_loss)]
 pub fn human_size(size_bytes: u64) -> String {
@@ -35,34 +35,21 @@ pub fn human_size(size_bytes: u64) -> String {
 }
 
 pub fn generate_shell_html() -> String {
-    // The logo template is cloned into the header by script.js: inlined SVG
-    // follows the page's CSS variables, which an <img> cannot (Chromium
-    // ignores prefers-color-scheme inside SVG images).
-    format!(
-        r#"<!doctype html>
-<html>
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>VidDeck</title>
-    <link rel="icon" type="image/svg+xml" href="/viddeck.svg">
-    <link rel="stylesheet" href="/style.css">
-</head>
-<body>
-    <div id="app"></div>
-    <div id="lightbox" class="lightbox"></div>
-    <div id="logo-template" hidden>{logo}</div>
-    <script src="/script.js"></script>
-</body>
-</html>
-"#,
-        logo = crate::assets::LOGO_SVG
-    )
+    // The logo is inlined because an <img> cannot use the CSS variables of the
+    // page (Chromium ignores prefers-color-scheme inside SVG images).
+    crate::assets::INDEX_HTML.replace("<!--LOGO-->", crate::assets::LOGO_SVG)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_contains_the_logo() {
+        let html = generate_shell_html();
+        assert!(html.contains("logo-line"));
+        assert!(!html.contains("<!--LOGO-->"));
+    }
 
     #[test]
     fn human_ts_seconds_only() {

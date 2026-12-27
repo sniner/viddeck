@@ -2,20 +2,34 @@
 
 const PAGE_SIZE = 50;
 const CONFIG_KEY = 'viddeck_config';
+// The video list must match BROWSER_COMPAT_VIDEO in ffmpeg.rs.
+const BROWSER_COMPAT_VIDEO = ['H264', 'VP8', 'VP9', 'AV1'];
 const BROWSER_COMPAT_AUDIO = ['AAC', 'MP3', 'OPUS', 'VORBIS', 'FLAC', 'PCM', 'MP2'];
+const CODEC_NAMES = { H264: 'H.264', MPEG2VIDEO: 'MPEG-2', MPEG4: 'MPEG-4' };
 
 const APP = {
     videos: {},
     root: '',
-    scanning: false,
+    scanning: true,
     remote: false,
     readOnly: false,
-    settings: { mode: 'percent', offset: 50, width: 1280 },
-    searchTerm: '',
-    activeTab: 0,
+    loaded: false,
+    settings: {
+        style: 'lighttable',
+        sort: 'name',
+        zoom: window.innerWidth <= 640 ? 150 : 220,
+        mode: 'percent',
+        offset: 50,
+        width: 1280,
+    },
+    searchTerm: sessionStorage.getItem('viddeck_search') || '',
+    page: parseInt(sessionStorage.getItem('viddeck_tab') || '0') || 0,
+    visibleIds: [],
 };
 
 // --- Utilities ---
+
+const $ = id => document.getElementById(id);
 
 function humanTs(sec) {
     const total = Math.max(0, sec);
@@ -39,620 +53,471 @@ function humanSize(bytes) {
 
 function el(tag, attrs, ...children) {
     const e = document.createElement(tag);
-    if (attrs) {
-        for (const [k, v] of Object.entries(attrs)) {
-            if (k === 'className') e.className = v;
-            else if (k.startsWith('on')) e.addEventListener(k.slice(2).toLowerCase(), v);
-            else if (k === 'style' && typeof v === 'object') Object.assign(e.style, v);
-            else e.setAttribute(k, v);
-        }
+    for (const [k, v] of Object.entries(attrs || {})) {
+        if (v == null || v === false) continue;
+        if (k === 'className') e.className = v;
+        else if (k.startsWith('on')) e.addEventListener(k.slice(2).toLowerCase(), v);
+        else e.setAttribute(k, v);
     }
-    for (const c of children) {
-        if (c == null) continue;
-        e.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
-    }
+    e.append(...children.filter(c => c != null));
     return e;
+}
+
+function icon(name) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('class', 'icon');
+    const use = document.createElementNS(ns, 'use');
+    use.setAttribute('href', `#i-${name}`);
+    svg.appendChild(use);
+    return svg;
+}
+
+function iconButton(name, label, onClick, attrs) {
+    return el('button', { className: 'icon-btn', title: label, 'aria-label': label, onClick, ...attrs }, icon(name));
 }
 
 // --- Settings ---
 
 function loadSettings() {
     try {
-        const stored = JSON.parse(localStorage.getItem(CONFIG_KEY));
-        if (stored) {
-            if (stored.mode) APP.settings.mode = stored.mode;
-            if (stored.offset != null) APP.settings.offset = Number(stored.offset);
-            if (stored.width != null) APP.settings.width = Number(stored.width);
+        const stored = JSON.parse(localStorage.getItem(CONFIG_KEY)) || {};
+        for (const [key, fallback] of Object.entries(APP.settings)) {
+            const value = stored[key];
+            if (value == null) continue;
+            if (typeof fallback === 'number') {
+                if (Number.isFinite(Number(value))) APP.settings[key] = Number(value);
+            } else {
+                APP.settings[key] = value;
+            }
         }
-    } catch(e) { /* ignore */ }
+    } catch (e) { /* unreadable settings: keep the defaults */ }
 }
 
-function saveSettings() {
-    localStorage.setItem(CONFIG_KEY, JSON.stringify(APP.settings));
+function setSetting(key, value) {
+    APP.settings[key] = value;
+    try {
+        localStorage.setItem(CONFIG_KEY, JSON.stringify(APP.settings));
+    } catch (e) { /* storage disabled: the setting applies until reload */ }
+}
+
+function applyLook() {
+    document.body.dataset.style = APP.settings.style;
+    document.documentElement.style.setProperty('--thumb', `${APP.settings.zoom}px`);
+    $('offset-label').textContent = APP.settings.mode === 'seconds'
+        ? 'Seconds into the chapter' : 'Percent of the chapter';
+}
+
+function initControls() {
+    const s = APP.settings;
+    const bind = (id, key, convert, apply) => {
+        const input = $(id);
+        input.value = String(s[key]);
+        // A stored value without a matching option, e.g. from another version
+        if (input.tagName === 'SELECT' && input.selectedIndex < 0) {
+            input.selectedIndex = 0;
+            s[key] = convert(input.value);
+        }
+        input.addEventListener(input.type === 'range' ? 'input' : 'change', () => {
+            setSetting(key, convert(input.value));
+            apply();
+        });
+    };
+    bind('set-style', 'style', String, applyLook);
+    bind('zoom', 'zoom', Number, applyLook);
+    bind('sort', 'sort', String, () => { setPage(0); showVideos(); });
+    bind('set-mode', 'mode', String, () => { applyLook(); updateThumbnails(); });
+    bind('set-offset', 'offset', Number, updateThumbnails);
+    bind('set-width', 'width', Number, updateThumbnails);
+
+    $('search').value = APP.searchTerm;
+    $('search').addEventListener('input', e => {
+        APP.searchTerm = e.target.value;
+        sessionStorage.setItem('viddeck_search', APP.searchTerm);
+        setPage(0);
+        showVideos();
+    });
+
+    document.addEventListener('click', e => {
+        if (!$('settings').contains(e.target)) $('settings').open = false;
+    });
+    applyLook();
 }
 
 // --- API ---
 
 let fetchTimer = null;
 let fetchInFlight = false;
+let fetchAgain = false;
 
 function scheduleFetch(delayMs) {
-    if (fetchTimer) clearTimeout(fetchTimer);
+    clearTimeout(fetchTimer);
     fetchTimer = setTimeout(fetchVideos, delayMs);
 }
 
 async function fetchVideos() {
-    if (fetchTimer) { clearTimeout(fetchTimer); fetchTimer = null; }
-    if (fetchInFlight) return;
+    clearTimeout(fetchTimer);
+    if (fetchInFlight) {
+        fetchAgain = true;
+        return;
+    }
     fetchInFlight = true;
     try {
         const res = await fetch('/api/videos');
         const data = await res.json();
-        const wasScanning = APP.scanning;
         APP.videos = data.videos;
         APP.root = data.root;
         APP.scanning = data.scanning;
         APP.remote = data.remote;
         APP.readOnly = data.read_only;
+        APP.loaded = true;
 
-        if (wasScanning && !APP.scanning) {
-            // Scan just finished — full render with final sorted list
-            render();
-        } else if (APP.scanning && document.getElementById('cards-container')) {
-            // Still scanning but already showing content — just update header count
-            updateScanProgress();
-            scheduleFetch(2000);
-        } else {
-            // First render, or non-scanning refresh (SSE from watcher, rename, etc.)
-            render();
-        }
-    } catch(e) {
+        // During the scan, videos already on the page stay where they are;
+        // the complete list replaces them at the end.
+        if (APP.scanning && $('videos').childElementCount > 0) showCount();
+        else showVideos();
+        if (APP.scanning) scheduleFetch(2000);
+    } catch (e) {
         console.error('Failed to fetch videos:', e);
     } finally {
         fetchInFlight = false;
+        if (fetchAgain) {
+            fetchAgain = false;
+            fetchVideos();
+        }
     }
 }
 
 async function apiCall(endpoint, id) {
     try {
         const res = await fetch(`/api/${endpoint}?id=${encodeURIComponent(id)}`, { method: 'POST' });
-        if (!res.ok) {
-            alert(`Command failed: ${await res.text()}`);
-        }
+        if (!res.ok) alert(`Command failed: ${await res.text() || res.statusText}`);
     } catch (e) {
         alert(`Error: ${e}`);
     }
 }
 
-async function submitRename(id) {
-    const input = document.getElementById(`input-${id}`);
-    if (!input) return;
+// --- Rename ---
 
-    const newName = input.value.trim();
-    if (!newName) return;
-
-    try {
-        const formData = new URLSearchParams();
-        formData.append('id', id);
-        formData.append('new_name', newName);
-        const res = await fetch('/api/rename', {
-            method: 'POST',
-            body: formData
-        });
-
-        if (res.ok) {
-            const result = await res.json();
-            delete renameState[id];
-            // Update local state
-            const entry = APP.videos[result.old_id];
-            if (entry) {
-                delete APP.videos[result.old_id];
-                entry.rel_path = result.rel_path;
-                APP.videos[result.new_id] = entry;
-            }
-            render();
-        } else {
-            alert(`Rename failed: ${await res.text()}`);
-        }
-    } catch (e) {
-        alert(`Error: ${e}`);
-    }
-}
-
-// --- Rename UI ---
-
-const renameState = {};
+// Video id -> text in the rename field. Cards are rebuilt whenever the library
+// changes, so the text cannot be kept in the input element alone.
+const renameDrafts = new Map();
 
 function startRename(id) {
-    const container = document.getElementById(`title-${id}`);
-    if (!container || renameState[id]) return;
-
-    renameState[id] = true;
-    const currentName = container.querySelector('.title-text').textContent;
-
-    container.textContent = '';
-    const form = el('div', { className: 'rename-form', onClick: e => e.stopPropagation() });
-    const input = el('input', { type: 'text', className: 'rename-input', id: `input-${id}`, value: currentName });
-    const saveBtn = el('button', { className: 'btn-icon-raw', title: 'Save', onClick: () => submitRename(id) }, '\u2705');
-    const cancelBtn = el('button', { className: 'btn-icon-raw', title: 'Cancel', onClick: () => cancelRename(id) }, '\u274c');
-
-    input.addEventListener('keydown', e => {
-        if (e.key === 'Enter') submitRename(id);
-        if (e.key === 'Escape') cancelRename(id);
-    });
-
-    form.appendChild(input);
-    form.appendChild(saveBtn);
-    form.appendChild(cancelBtn);
-    container.appendChild(form);
+    renameDrafts.set(id, APP.videos[id].rel_path);
+    refreshCard(id);
+    const input = $(`rename-${id}`);
     input.focus();
     input.select();
 }
 
 function cancelRename(id) {
-    delete renameState[id];
-    render();
+    renameDrafts.delete(id);
+    refreshCard(id);
 }
 
-// --- Thumbnail URL ---
-
-function thumbUrl(vidId, idx) {
-    const s = APP.settings;
-    return `/thumb/${vidId}/${idx}.jpg?mode=${s.mode}&offset=${s.offset}&width=${s.width}`;
-}
-
-// --- Transcode helpers ---
-
-const BROWSER_COMPAT_VIDEO = ['H264', 'VP8', 'VP9', 'AV1'];
-
-function needsTranscode(vidId) {
-    const v = APP.videos[vidId];
-    if (!v) return false;
-    const badVideo = v.codec && !BROWSER_COMPAT_VIDEO.some(ok => v.codec.toUpperCase().includes(ok));
-    const badAudio = v.audio_codecs && v.audio_codecs.length > 0
-        && v.audio_codecs.some(c => !BROWSER_COMPAT_AUDIO.some(ok => c.includes(ok)));
-    return badVideo || badAudio;
-}
-function videoSrc(vidId) {
-    return needsTranscode(vidId) ? `/video/${vidId}/transcode` : `/video/${vidId}`;
-}
-function videoSrcAt(vidId, t) {
-    return needsTranscode(vidId) ? `/video/${vidId}/transcode?t=${Math.floor(t)}` : `/video/${vidId}`;
-}
-
-// --- Rendering ---
-
-function renderChips(id, video) {
-    const frag = document.createDocumentFragment();
-    const chip = text => { const s = el('span', null, text); frag.appendChild(s); };
-
-    chip(`\u23f1\ufe0f ${humanTs(video.duration)}`);
-    chip(`\ud83d\udcbe ${humanSize(video.size)}`);
-    if (video.width > 0) chip(`\ud83d\udcd0 ${video.width}x${video.height}`);
-    if (video.fps > 0) chip(`\ud83c\udf9e\ufe0f ${video.fps.toFixed(2)} fps`);
-    if (video.codec) chip(`\u2699\ufe0f ${video.codec}`);
-    if (video.audio_codecs && video.audio_codecs.length > 0) {
-        chip(`\ud83d\udd0a ${video.audio_codecs.join(', ')}`);
+async function submitRename(id) {
+    const newName = (renameDrafts.get(id) || '').trim();
+    if (!newName) return;
+    try {
+        const res = await fetch('/api/rename', {
+            method: 'POST',
+            body: new URLSearchParams({ id, new_name: newName }),
+        });
+        if (!res.ok) {
+            alert(`Rename failed: ${await res.text()}`);
+            return;
+        }
+        const result = await res.json();
+        renameDrafts.delete(id);
+        const entry = APP.videos[result.old_id];
+        if (entry) {
+            delete APP.videos[result.old_id];
+            entry.rel_path = result.rel_path;
+            APP.videos[result.new_id] = entry;
+        }
+        showVideos();
+    } catch (e) {
+        alert(`Error: ${e}`);
     }
-    if (needsTranscode(id)) chip('\ud83d\udd04 Transcode');
-    return frag;
 }
 
-function renderChapterItem(vidId, idx, chapter) {
-    const dur = humanTs(chapter.end - chapter.start);
-    const title = chapter.title || `Chapter ${idx + 1}`;
-
-    const item = el('div', { className: 'chapter-item' });
-    const img = el('img', {
-        className: 'chapter-thumb',
-        src: thumbUrl(vidId, idx),
-        loading: 'lazy',
+function renderRename(id) {
+    const input = el('input', {
+        type: 'text',
+        id: `rename-${id}`,
+        value: renameDrafts.get(id),
+        'aria-label': 'New name',
+        onInput: e => renameDrafts.set(id, e.target.value),
+        onKeydown: e => {
+            if (e.key === 'Enter') submitRename(id);
+            if (e.key === 'Escape') cancelRename(id);
+        },
     });
-    // Read img.src at click time so settings changes are reflected
-    img.addEventListener('click', () => lb.openChapter(img.src, vidId, chapter.start));
-    item.appendChild(img);
-
-    const overlay = el('div', { className: 'chapter-overlay' });
-    // Duration prefix so the value does not read as a start position
-    overlay.appendChild(el('div', { className: 'chapter-time' }, '\u23f1\ufe0f ' + dur));
-    const titleEl = el('div', { className: 'chapter-title', title: title });
-    titleEl.textContent = title;
-    overlay.appendChild(titleEl);
-    item.appendChild(overlay);
-
-    return item;
+    return el('div', { className: 'rename' },
+        input,
+        iconButton('check', 'Save', () => submitRename(id)),
+        iconButton('close', 'Cancel', () => cancelRename(id)));
 }
 
-function renderCard(id, video, tabIdx) {
-    const card = el('div', { className: 'video-card', 'data-tab': String(tabIdx), 'data-path': video.rel_path.toLowerCase() });
+// --- Playback sources ---
 
-    // Header
-    const header = el('div', { className: 'video-header' });
-    const info = el('div', { className: 'video-info' });
+function needsTranscode(video) {
+    const compatible = (codec, list) => list.some(ok => codec.toUpperCase().includes(ok));
+    return (video.codec && !compatible(video.codec, BROWSER_COMPAT_VIDEO))
+        || video.audio_codecs.some(c => !compatible(c, BROWSER_COMPAT_AUDIO));
+}
 
-    const titleDiv = el('div', { className: 'video-title', id: `title-${id}` });
-    const titleSpan = el('span', { className: 'title-text' });
-    titleSpan.textContent = video.rel_path;
-    titleDiv.appendChild(titleSpan);
-    if (!APP.readOnly) {
-        titleDiv.appendChild(el('button', { className: 'btn-icon-raw', title: 'Rename', onClick: () => startRename(id) }, '\u270f\ufe0f'));
+function thumbUrl(id, idx) {
+    const s = APP.settings;
+    return `/thumb/${id}/${idx}.jpg?mode=${s.mode}&offset=${s.offset}&width=${s.width}`;
+}
+
+function updateThumbnails() {
+    document.querySelectorAll('.frame img').forEach(img => {
+        img.src = thumbUrl(img.dataset.id, img.dataset.idx);
+    });
+}
+
+// --- Cards ---
+
+function chapterTitle(video, idx) {
+    return video.chapters[idx].title || (video.chapters.length > 1 ? `Chapter ${idx + 1}` : 'Whole video');
+}
+
+function facts(video) {
+    const codec = c => CODEC_NAMES[c.toUpperCase()] || c.toUpperCase();
+    return [
+        humanTs(video.duration),
+        humanSize(video.size),
+        video.width > 0 ? `${video.width}×${video.height}` : '',
+        video.fps > 0 ? `${parseFloat(video.fps.toFixed(2))} fps` : '',
+        video.codec ? codec(video.codec) : '',
+        video.audio_codecs.map(codec).join(', '),
+        needsTranscode(video) ? 'converted for the browser' : '',
+    ].filter(Boolean).join(' · ');
+}
+
+// Directory, tags such as [1080p] and the extension are set apart from the name.
+function renderName(relPath) {
+    const [, dir, name, rest] = relPath.match(/^(.*[\\/])?(.+?)(\s*[[{].*|\.[^.]*)?$/s) || [null, '', relPath, ''];
+    return el('h2', null,
+        dir ? el('span', null, dir) : null,
+        name,
+        rest ? el('span', null, rest) : null);
+}
+
+function renderFrame(id, video, idx) {
+    const chapter = video.chapters[idx];
+    const title = chapterTitle(video, idx);
+    return el('button', { className: 'frame', title, onClick: () => lightbox.openChapter(id, idx) },
+        el('img', { src: thumbUrl(id, idx), alt: '', loading: 'lazy', 'data-id': id, 'data-idx': idx }),
+        el('span', { className: 'caption' },
+            el('b', null, title),
+            el('i', { title: 'Length of the chapter' }, humanTs(chapter.end - chapter.start))));
+}
+
+function renderHead(id, video) {
+    const actions = el('div', { className: 'actions' },
+        el('button', { className: 'play', title: 'Play in browser', onClick: () => lightbox.play(id, 0) }, icon('play'), 'Play'));
+    if (!APP.remote) {
+        actions.append(
+            iconButton('system', 'Open in system player', () => apiCall('open_file', id)),
+            iconButton('folder', 'Open folder', () => apiCall('open_dir', id)));
     }
-    info.appendChild(titleDiv);
+    if (!APP.readOnly) actions.append(iconButton('rename', 'Rename', () => startRename(id)));
 
-    const meta = el('div', { className: 'video-meta' });
-    meta.appendChild(renderChips(id, video));
-    info.appendChild(meta);
-    header.appendChild(info);
+    return el('div', { className: 'head' },
+        el('div', { className: 'title' },
+            renameDrafts.has(id) ? renderRename(id) : renderName(video.rel_path),
+            el('p', null, facts(video))),
+        renameDrafts.has(id) ? null : actions);
+}
 
-    const actions = el('div', { className: 'video-actions' });
-    if (APP.remote) {
-        actions.appendChild(el('button', { className: 'btn-icon', onClick: () => lb.openVideo(videoSrc(id)), title: 'Play' }, '\u25b6\ufe0f'));
-    } else {
-        actions.appendChild(el('button', { className: 'btn-icon', onClick: () => apiCall('open_file', id), title: 'Open in system player' }, '\u25b6\ufe0f System'));
-        actions.appendChild(el('button', { className: 'btn-icon', onClick: () => lb.openVideo(videoSrc(id)), title: 'Play in browser' }, '\ud83c\udf10 Browser'));
-        actions.appendChild(el('button', { className: 'btn-icon', onClick: () => apiCall('open_dir', id), title: 'Open directory' }, '\ud83d\udcc2 Folder'));
-    }
-    header.appendChild(actions);
-    card.appendChild(header);
-
-    // Chapters grid
-    const grid = el('div', { className: 'chapters-grid' });
-    video.chapters.forEach((ch, i) => grid.appendChild(renderChapterItem(id, i, ch)));
-    card.appendChild(grid);
-
+function renderCard(id, video) {
+    const card = el('section', { className: 'video', id: `video-${id}` },
+        renderHead(id, video),
+        el('div', { className: 'frames' }, ...video.chapters.map((_, idx) => renderFrame(id, video, idx))));
+    if (video.aspect > 0) card.style.setProperty('--aspect', video.aspect);
     return card;
 }
 
-function renderTabBar(count) {
-    const tabCount = Math.ceil(count / PAGE_SIZE);
-    if (tabCount <= 1) return null;
-
-    const bar = el('div', { className: 'tab-bar' });
-    for (let t = 0; t < tabCount; t++) {
-        const start = t * PAGE_SIZE + 1;
-        const end = Math.min((t + 1) * PAGE_SIZE, count);
-        const btn = el('button', {
-            className: 'tab-btn' + (t === APP.activeTab ? ' active' : ''),
-            'data-tab': String(t),
-            onClick: () => { APP.activeTab = t; sessionStorage.setItem('viddeck_tab', t); showTab(); },
-        }, `${start}\u2013${end}`);
-        bar.appendChild(btn);
-    }
-    return bar;
+function refreshCard(id) {
+    const head = document.querySelector(`#video-${id} .head`);
+    if (head) head.replaceWith(renderHead(id, APP.videos[id]));
 }
 
-function renderControls() {
-    const s = APP.settings;
-    const row = el('div', { className: 'controls-row' });
+// --- List ---
 
-    // Search
-    const searchBox = el('div', { className: 'search-box' });
-    searchBox.appendChild(el('span', { className: 'search-icon' }, '\ud83d\udd0d'));
-    const searchInput = el('input', { type: 'search', id: 'search-input', placeholder: 'Search videos...', autocomplete: 'off' });
-    searchInput.value = APP.searchTerm;
-    searchInput.addEventListener('input', e => {
-        APP.searchTerm = e.target.value;
-        sessionStorage.setItem('viddeck_search', APP.searchTerm);
-        filterAndShow();
-    });
-    searchBox.appendChild(searchInput);
-    row.appendChild(searchBox);
+const SORTERS = {
+    name: () => 0,
+    newest: (a, b) => b.modified - a.modified,
+    longest: (a, b) => b.duration - a.duration,
+    largest: (a, b) => b.size - a.size,
+};
 
-    // Controls div
-    const controls = el('div', { className: 'controls' });
-
-    // Mode
-    const modeGroup = el('div', { className: 'control-group' });
-    modeGroup.appendChild(el('label', null, 'Preview Position'));
-    const modeSelect = el('select');
-    modeSelect.appendChild(el('option', { value: 'percent', ...(s.mode === 'percent' ? { selected: '' } : {}) }, 'Percent (%)'));
-    modeSelect.appendChild(el('option', { value: 'seconds', ...(s.mode === 'seconds' ? { selected: '' } : {}) }, 'Seconds (s)'));
-    modeSelect.addEventListener('change', e => { APP.settings.mode = e.target.value; saveSettings(); updateThumbnails(); });
-    modeGroup.appendChild(modeSelect);
-
-    // Offset
-    const offsetInput = el('input', { type: 'number', value: String(s.offset), step: '0.5', style: { width: '80px' } });
-    offsetInput.addEventListener('change', e => { APP.settings.offset = Number(e.target.value); saveSettings(); updateThumbnails(); });
-    modeGroup.appendChild(offsetInput);
-    controls.appendChild(modeGroup);
-
-    // Width
-    const widthGroup = el('div', { className: 'control-group' });
-    widthGroup.appendChild(el('label', null, 'Size'));
-    const widthSelect = el('select');
-    for (const [val, label] of [['640','Small (640px)'],['1280','Medium (1280px)'],['1920','Large (1920px)'],['0','Original Size']]) {
-        widthSelect.appendChild(el('option', { value: val, ...(String(s.width) === val ? { selected: '' } : {}) }, label));
-    }
-    widthSelect.addEventListener('change', e => { APP.settings.width = Number(e.target.value); saveSettings(); updateThumbnails(); });
-    widthGroup.appendChild(widthSelect);
-    controls.appendChild(widthGroup);
-
-    row.appendChild(controls);
-    return row;
+function setPage(page) {
+    APP.page = page;
+    sessionStorage.setItem('viddeck_tab', page);
 }
 
-// --- Update thumbnails without re-render ---
-
-function updateThumbnails() {
-    document.querySelectorAll('.chapter-thumb').forEach(img => {
-        const oldSrc = img.getAttribute('src');
-        if (!oldSrc) return;
-        // Parse vidId and idx from URL: /thumb/{vidId}/{idx}.jpg?...
-        const match = oldSrc.match(/^\/thumb\/([^/]+)\/(\d+)\.jpg/);
-        if (match) {
-            img.src = thumbUrl(match[1], match[2]);
-        }
-    });
+function showCount() {
+    const total = Object.keys(APP.videos).length;
+    const videos = `${total} ${total === 1 ? 'video' : 'videos'}`;
+    const count = $('count');
+    count.title = APP.root;
+    if (APP.scanning) count.textContent = `Scanning… ${videos}`;
+    else if (APP.searchTerm.trim()) count.textContent = `${APP.visibleIds.length} of ${videos}`;
+    else count.textContent = videos;
 }
 
-// --- Tab / Filter logic ---
-
-let sortedIds = [];
-let filteredIds = [];
-
-function getSortedIds() {
-    return Object.entries(APP.videos)
-        .sort((a, b) => a[1].rel_path.localeCompare(b[1].rel_path))
-        .map(e => e[0]);
+function showMessage(heading, text, busy) {
+    const box = $('message');
+    box.hidden = !heading;
+    box.replaceChildren(...(heading ? [
+        busy ? el('div', { className: 'loader' }) : '',
+        el('h2', null, heading),
+        text ? el('p', null, text) : '',
+    ] : []));
 }
 
-function filterAndShow() {
+function showVideos() {
+    if (!APP.loaded) return;
     const term = APP.searchTerm.toLowerCase().trim();
-    const noResults = document.getElementById('no-results');
-    const emptyState = document.getElementById('empty-state');
-    const tabBar = document.querySelector('.tab-bar');
-
-    if (!term) {
-        filteredIds = sortedIds;
-    } else {
-        filteredIds = sortedIds.filter(id => {
-            const v = APP.videos[id];
-            return v && v.rel_path.toLowerCase().includes(term);
-        });
+    const byChoice = SORTERS[APP.settings.sort];
+    APP.visibleIds = Object.entries(APP.videos)
+        .filter(([, v]) => v.rel_path.toLowerCase().includes(term))
+        .sort(([, a], [, b]) => byChoice(a, b) || a.rel_path.localeCompare(b.rel_path))
+        .map(([id]) => id);
+    for (const id of renameDrafts.keys()) {
+        if (!APP.videos[id]) renameDrafts.delete(id);
     }
+    // During the scan the list is still short; keep the remembered page
+    const pageCount = Math.max(1, Math.ceil(APP.visibleIds.length / PAGE_SIZE));
+    if (APP.page >= pageCount && !APP.scanning) setPage(0);
 
-    // Rebuild tab bar for filtered results
-    if (tabBar) tabBar.remove();
-    const container = document.querySelector('.container');
-    const cardsStart = document.getElementById('cards-container');
+    showCount();
+    showPage(Math.min(APP.page, pageCount - 1));
 
-    const maxTab = Math.max(0, Math.ceil(filteredIds.length / PAGE_SIZE) - 1);
-    if (term) APP.activeTab = 0;
-    if (APP.activeTab > maxTab) APP.activeTab = 0;
-
-    if (filteredIds.length > PAGE_SIZE) {
-        const newBar = renderTabBar(filteredIds.length);
-        if (newBar) container.insertBefore(newBar, cardsStart);
-    }
-
-    showTab();
-
-    // Reflect the filter in the header count
-    const subtitle = document.getElementById('header-subtitle');
-    if (subtitle && !APP.scanning) {
-        const total = Object.keys(APP.videos).length;
-        subtitle.textContent = term
-            ? `${filteredIds.length} of ${total} videos in ${APP.root}`
-            : `${total} videos in ${APP.root}`;
-    }
-
-    if (noResults) noResults.style.display = filteredIds.length === 0 && sortedIds.length > 0 ? 'block' : 'none';
-    if (emptyState) emptyState.style.display = sortedIds.length === 0 && !APP.scanning ? '' : 'none';
+    if (APP.visibleIds.length > 0) showMessage(null);
+    else if (Object.keys(APP.videos).length > 0) showMessage('No results', 'No video matches the search.');
+    else if (APP.scanning) showMessage('Scanning the library…', '', true);
+    else showMessage('No videos found', `There are no videos in ${APP.root}.`);
 }
 
-function showTab() {
-    const start = APP.activeTab * PAGE_SIZE;
-    const pageIds = filteredIds.slice(start, start + PAGE_SIZE);
+function showPage(page) {
+    const ids = APP.visibleIds;
+    const buttons = [];
+    for (let p = 0; ids.length > PAGE_SIZE && p * PAGE_SIZE < ids.length; p++) {
+        buttons.push(el('button', {
+            'aria-current': p === page ? 'page' : null,
+            onClick: () => { setPage(p); showPage(p); },
+        }, `${p * PAGE_SIZE + 1}–${Math.min((p + 1) * PAGE_SIZE, ids.length)}`));
+    }
+    $('pages').replaceChildren(...buttons);
 
-    const container = document.getElementById('cards-container');
-    container.textContent = '';
-
-    pageIds.forEach((id, i) => {
-        const video = APP.videos[id];
-        if (video) container.appendChild(renderCard(id, video, APP.activeTab));
-    });
-
-    // Update tab bar active state
-    document.querySelectorAll('.tab-btn').forEach(btn => {
-        btn.classList.toggle('active', parseInt(btn.dataset.tab) === APP.activeTab);
-    });
-}
-
-// --- Scanning progress (no re-render) ---
-
-function updateScanProgress() {
-    const count = Object.keys(APP.videos).length;
-    const subtitle = document.getElementById('header-subtitle');
-    if (subtitle) {
-        subtitle.textContent = `Scanning\u2026 ${count} videos found in ${APP.root}`;
+    const focused = document.activeElement;
+    const selection = focused && focused.id.startsWith('rename-')
+        ? [focused.id, focused.selectionStart, focused.selectionEnd] : null;
+    $('videos').replaceChildren(
+        ...ids.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map(id => renderCard(id, APP.videos[id])));
+    if (selection && $(selection[0])) {
+        $(selection[0]).focus();
+        $(selection[0]).setSelectionRange(selection[1], selection[2]);
     }
 }
 
-// --- Main render ---
+// --- Enlarged chapter and player ---
 
-function render() {
-    const app = document.getElementById('app');
-    app.textContent = '';
+const lightbox = {
+    chapter: null, // [video id, chapter index] while a chapter image is shown
+    returnFocus: null,
 
-    if (APP.scanning && Object.keys(APP.videos).length === 0) {
-        const screen = el('div', { className: 'scanning-screen' });
-        const content = el('div', { className: 'scanning-content' });
-        content.appendChild(el('div', { className: 'loader' }));
-        content.appendChild(el('h2', null, 'Scanning library...'));
-        screen.appendChild(content);
-        app.appendChild(screen);
-        scheduleFetch(2000);
-        return;
-    }
-
-    const container = el('div', { className: 'container' });
-
-    // Header
-    const header = el('header');
-    const headerContent = el('div', { className: 'header-content' });
-    // Inline clone of the logo so it follows the theme's CSS variables
-    const logoTpl = document.getElementById('logo-template');
-    if (logoTpl && logoTpl.firstElementChild) {
-        headerContent.appendChild(logoTpl.firstElementChild.cloneNode(true));
-    }
-    const headerText = el('div', { className: 'header-text' });
-    const h1 = el('h1', null, 'VidDeck');
-    headerText.appendChild(h1);
-    const count = Object.keys(APP.videos).length;
-    const subtitle = el('p', { id: 'header-subtitle' });
-    if (APP.scanning) {
-        subtitle.textContent = `Scanning\u2026 ${count} videos found in ${APP.root}`;
-    } else {
-        subtitle.textContent = `${count} videos in ${APP.root}`;
-    }
-    headerText.appendChild(subtitle);
-    headerContent.appendChild(headerText);
-    header.appendChild(headerContent);
-    header.appendChild(renderControls());
-    container.appendChild(header);
-
-    // Cards container
-    const cardsContainer = el('div', { id: 'cards-container' });
-    container.appendChild(cardsContainer);
-
-    // Empty state (hidden by default)
-    const emptyState = el('div', { className: 'empty-state', id: 'empty-state', style: { display: 'none' } });
-    emptyState.appendChild(el('div', { className: 'empty-icon' }, '\ud83d\udced'));
-    emptyState.appendChild(el('h3', null, 'No videos found'));
-    emptyState.appendChild(el('p', null, 'Try a different directory.'));
-    container.appendChild(emptyState);
-
-    // No results (hidden by default)
-    const noResults = el('div', { className: 'no-results', id: 'no-results' });
-    noResults.appendChild(el('div', { className: 'empty-icon' }, '\ud83d\udd0d'));
-    noResults.appendChild(el('h3', null, 'No results'));
-    noResults.appendChild(el('p', null, 'No videos found matching your search.'));
-    container.appendChild(noResults);
-
-    app.appendChild(container);
-
-    // Restore search term
-    APP.searchTerm = sessionStorage.getItem('viddeck_search') || '';
-    const savedTab = parseInt(sessionStorage.getItem('viddeck_tab') || '0');
-    APP.activeTab = savedTab;
-
-    // Compute sorted IDs and filter
-    sortedIds = getSortedIds();
-    filterAndShow();
-
-    // If still scanning, poll for updates (cards stay stable, only header updates)
-    if (APP.scanning) {
-        scheduleFetch(2000);
-    }
-}
-
-// --- Lightbox ---
-
-const lb = {
-    el: null,
     init() {
-        this.el = document.getElementById('lightbox');
-        this.el.addEventListener('click', (e) => {
-            if (e.target.closest('video')) return;
-            this.close();
+        $('lightbox').addEventListener('click', e => {
+            if (!e.target.closest('button, video')) this.close();
         });
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape') this.close();
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape') {
+                this.close();
+                $('settings').open = false;
+            }
+            if (this.chapter && e.key === 'ArrowLeft') this.step(-1);
+            if (this.chapter && e.key === 'ArrowRight') this.step(1);
         });
     },
-    _clear() {
-        this.el.innerHTML = '';
-    },
-    _addCloseBtn() {
-        const btn = document.createElement('button');
-        btn.className = 'lightbox-close';
-        btn.textContent = '\u00d7';
-        this.el.appendChild(btn);
-    },
-    _createVideo(src) {
-        const video = document.createElement('video');
-        video.controls = true;
-        video.autoplay = true;
-        video.addEventListener('click', (e) => e.stopPropagation());
-        const source = document.createElement('source');
-        source.src = src;
-        // Only transcoded streams are known to be MP4; direct files may be
-        // MKV/AVI/WebM, so let the browser sniff those.
-        if (src.includes('/transcode')) source.type = 'video/mp4';
-        video.appendChild(source);
-        return video;
-    },
-    openImage(src) {
-        this._clear();
-        const img = document.createElement('img');
-        img.src = src;
-        img.title = 'Click to close';
-        this.el.appendChild(img);
-        this._addCloseBtn();
-        this.el.classList.add('active');
-    },
-    openChapter(imgSrc, vidId, startSec) {
-        const t = Math.floor(startSec);
-        this._clear();
-        const img = document.createElement('img');
-        img.src = imgSrc;
-        img.title = 'Click to close';
-        this.el.appendChild(img);
 
-        const actions = document.createElement('div');
-        actions.className = 'lightbox-actions';
-        const playBtn = document.createElement('button');
-        playBtn.className = 'lightbox-btn';
-        playBtn.title = 'Play in browser';
-        playBtn.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" fill="white"><path d="M8 5v14l11-7z"/></svg>';
-        const playSrc = videoSrcAt(vidId, startSec);
-        playBtn.addEventListener('click', (e) => { e.stopPropagation(); lb.openVideoAt(playSrc, t); });
-        actions.appendChild(playBtn);
-        this.el.appendChild(actions);
+    show(title, detail, stage, foot) {
+        const box = $('lightbox');
+        if (!box.classList.contains('active')) this.returnFocus = document.activeElement;
+        const close = iconButton('close', 'Close', () => this.close());
+        box.replaceChildren(
+            el('div', { className: 'lb-head' },
+                el('div', null, el('b', null, title), detail ? el('span', null, detail) : null), close),
+            el('div', { className: 'lb-stage' }, ...stage),
+            el('div', { className: 'lb-foot' }, foot));
+        box.classList.add('active');
+        close.focus();
+    },
 
-        this._addCloseBtn();
-        this.el.classList.add('active');
+    openChapter(id, idx) {
+        const video = APP.videos[id];
+        const last = video.chapters.length - 1;
+        this.chapter = [id, idx];
+        this.show(
+            chapterTitle(video, idx),
+            last > 0 ? `${video.rel_path} · ${idx + 1} of ${last + 1}` : video.rel_path,
+            [
+                iconButton('prev', 'Previous chapter', () => this.step(-1), { disabled: idx === 0 }),
+                el('img', { src: thumbUrl(id, idx), alt: '' }),
+                iconButton('next', 'Next chapter', () => this.step(1), { disabled: idx === last }),
+            ],
+            el('button', { className: 'play', onClick: () => this.play(id, video.chapters[idx].start) },
+                icon('play'), last > 0 ? 'Play from here' : 'Play'));
     },
-    openVideo(src) {
-        this._clear();
-        this.el.appendChild(this._createVideo(src));
-        this._addCloseBtn();
-        this.el.classList.add('active');
+
+    step(by) {
+        const [id, idx] = this.chapter;
+        const video = APP.videos[id];
+        if (video && video.chapters[idx + by]) this.openChapter(id, idx + by);
     },
-    openVideoAt(src, t) {
-        this._clear();
-        const v = this._createVideo(src);
-        this.el.appendChild(v);
-        this._addCloseBtn();
-        this.el.classList.add('active');
-        // Only seek client-side for direct file URLs (not transcoded streams)
-        if (!src.includes('/transcode')) {
-            v.addEventListener('loadedmetadata', () => { v.currentTime = t; });
+
+    play(id, startSec) {
+        const entry = APP.videos[id];
+        const start = Math.floor(startSec);
+        const player = el('video', { controls: '', autoplay: '' });
+        if (needsTranscode(entry)) {
+            // The server starts the converted stream at the chapter
+            const query = start > 0 ? `?t=${start}` : '';
+            player.append(el('source', { src: `/video/${id}/transcode${query}`, type: 'video/mp4' }));
+        } else {
+            // No type: MKV and AVI are not declared playable by browsers that
+            // do play them, so the browser has to look at the file itself.
+            player.append(el('source', { src: `/video/${id}` }));
+            if (start > 0) player.addEventListener('loadedmetadata', () => { player.currentTime = start; });
         }
+        this.chapter = null;
+        this.show(entry.rel_path, '', [player], null);
     },
+
     close() {
-        this.el.classList.remove('active');
-        this.el.innerHTML = '';
-    }
+        const box = $('lightbox');
+        if (!box.classList.contains('active')) return;
+        this.chapter = null;
+        box.classList.remove('active');
+        box.replaceChildren();
+        if (this.returnFocus) this.returnFocus.focus({ preventScroll: true });
+    },
 };
 
 // --- Init ---
 
-document.addEventListener('DOMContentLoaded', () => {
-    lb.init();
-    loadSettings();
+loadSettings();
+initControls();
+lightbox.init();
+showMessage('Scanning the library…', '', true);
+fetchVideos();
 
-    // Restore search from session
-    APP.searchTerm = sessionStorage.getItem('viddeck_search') || '';
-
-    fetchVideos();
-
-    // SSE for live updates
-    const evtSource = new EventSource('/api/events');
-    evtSource.addEventListener('message', (e) => {
-        if (e.data === 'refresh') {
-            console.log('Filesystem change detected, fetching updates...');
-            fetchVideos();
-        }
-    });
+new EventSource('/api/events').addEventListener('message', e => {
+    if (e.data === 'refresh') fetchVideos();
 });

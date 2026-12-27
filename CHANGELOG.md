@@ -2,6 +2,31 @@
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **Two styles** for the page, light table and contact sheet, selected in the settings at the top
+  right. The browser remembers the choice
+- **Sorting** by name, date, duration or file size
+- **Thumbnail size**: a slider in the title bar changes how large the thumbnails are shown
+- **Enlarged thumbnail**: the arrow keys and two buttons go to the previous and next chapter
+
+### Changed
+
+- **Page design**: new title bar, icons instead of emoji, and more chapters on the screen at once.
+  The title bar stays visible while scrolling
+- **Playback buttons**: Play plays the video in the browser; the system player, the folder and
+  renaming have icon buttons beside it
+- **Thumbnails** show the full picture in its own proportions instead of a 16:9 section
+
+### Fixed
+
+- **Rename**: a change to the directory with `--watch` discarded the name being typed, and the
+  video could not be renamed until the page was reloaded
+- **Thumbnails** of anamorphic video, such as most DVDs, are no longer distorted
+- **Small screens**: file names are no longer cut off after a few letters
+
 ## [0.5.1] - 2026-09-25
 
 ### Changed

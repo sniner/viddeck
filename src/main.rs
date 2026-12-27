@@ -52,14 +52,16 @@ async fn main() -> anyhow::Result<()> {
         }
         if !args.remote {
             eprintln!(
-                "Note: the System and Folder buttons work only in a browser on this machine; \
-                 --remote replaces them with playback in the browser."
+                "Note: the buttons for the system player and the folder work only in a browser on \
+                 this machine; --remote removes them."
             );
         }
     }
 
     if args.remote {
-        println!("Remote mode: videos play in the browser, the System and Folder buttons are off.");
+        println!(
+            "Remote mode: videos play in the browser, without buttons for the system player and the folder."
+        );
     }
 
     // Init State

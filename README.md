@@ -1,8 +1,8 @@
 # VidDeck
 
-VidDeck shows the videos in a directory tree as a library in the web browser:
-one card per video, with a thumbnail for each chapter, the duration, resolution,
-codecs and file size. Videos play in the browser or in the player of the system.
+VidDeck shows the videos in a directory tree in the web browser, like slides on
+a light table: a thumbnail for each chapter of each video, with the duration,
+resolution, codecs and file size. Videos play in the browser or in the player of the system.
 VidDeck reads the videos with FFmpeg. It keeps no database, and it changes
 nothing in the directory unless you rename a file.
 
@@ -13,9 +13,12 @@ nothing in the directory unless you rename a file.
   and audio codecs of each video
 - **Chapter thumbnails**: one per chapter, or one for a video without chapters.
   You choose where in the chapter the thumbnail is taken (percent or seconds) and
-  how large it is. A click enlarges it, with a button that plays the video from
-  that chapter
+  how large it is shown. A click enlarges it; the arrow keys go to the previous
+  and next chapter, and a button plays the video from there
+- **Two styles**, light table and contact sheet, selected in the settings at the
+  top right. The browser remembers the choice
 - **Search** by file name or path, as you type
+- **Sort** by name, date, duration or file size
 - **Playback** in the browser or in the default player of the system. A video the
   browser cannot play, such as HEVC video or AC3 audio, is converted while it
   plays, with a hardware encoder where one is available
@@ -86,7 +89,7 @@ are found, and the complete list when the scan is done.
 | `--host HOST` | Address to listen on, by default `127.0.0.1`: an IP address (IPv6 with or without brackets) or a hostname |
 | `--port PORT` | Port to listen on, by default `8765` |
 | `-w`, `--watch` | Follow changes to the directory while VidDeck runs |
-| `--remote` | Replace the System, Browser and Folder buttons with one Play button for playback in the browser |
+| `--remote` | Play videos in the browser only, without the buttons for the system player and the folder |
 | `--read-only` | Disable renaming |
 | `--ffmpeg PATH` | The `ffmpeg` program to use, see [FFmpeg](#ffmpeg); also `VIDDECK_FFMPEG` |
 
@@ -111,9 +114,9 @@ the machine it runs on can reach it. With another address, anyone who can reach
 the port can browse and play the whole library, and rename files unless
 `--read-only` is set. Share it only on networks you trust.
 
-The System and Folder buttons open a program on the machine VidDeck runs on, so
-they work only in a browser on that machine. `--remote` replaces them with
-playback in the browser, for everyone else.
+The buttons for the system player and the folder open a program on the machine
+VidDeck runs on, so they work only in a browser on that machine. `--remote`
+removes them.
 
 ## License
 
